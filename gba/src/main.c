@@ -179,9 +179,47 @@ static void build_cursor(int cs) {
 
 static const s8 DR4[4] = { -1, 0, 1, 0 }, DC4[4] = { 0, 1, 0, -1 };
 
+/* ── Configurable buttons (saved to cartridge SRAM) ── */
+enum { ACT_NEXT, ACT_PREV, ACT_REMOVE, ACT_PAUSE, ACT_COUNT };
+static const u16 BTN[5] = { 0, KEY_B, KEY_L, KEY_R, KEY_SELECT };
+static const char* const BTN_NAME[5] = { "Ninguno", "B", "L", "R", "SELECT" };
+static const char* const ACT_NAME[ACT_COUNT] = { "Pieza siguiente", "Pieza anterior", "Quitar v\xED" "a", "Pausa" };
+static const u8 BIND_DEFAULT[ACT_COUNT] = { 3, 2, 1, 4 };   /* R, L, B, SELECT */
+static u8 bind[ACT_COUNT] = { 3, 2, 1, 4 };
+#define SRAM ((volatile u8*)0x0E000000)
+__attribute__((used)) static const char sram_tag[] __attribute__((aligned(4))) = "SRAM_V113";  /* lets emulators detect SRAM */
+static int act_pressed(int a) { return bind[a] && (pressed & BTN[bind[a]]); }
+static void save_bindings(void) {
+  SRAM[0] = 'T'; SRAM[1] = 'R'; SRAM[2] = 'N'; SRAM[3] = 1;
+  for (int i = 0; i < ACT_COUNT; i++) SRAM[4 + i] = bind[i];
+}
+static void load_bindings(void) {
+  if (SRAM[0] != 'T' || SRAM[1] != 'R' || SRAM[2] != 'N' || SRAM[3] != 1) return;
+  u8 b[ACT_COUNT], used = 0;
+  for (int i = 0; i < ACT_COUNT; i++) {
+    b[i] = SRAM[4 + i];
+    if (b[i] > 4 || (b[i] && (used & (1 << b[i])))) return;   /* corrupt: keep defaults */
+    if (b[i]) used |= 1 << b[i];
+  }
+  if (!b[ACT_PAUSE]) return;
+  for (int i = 0; i < ACT_COUNT; i++) bind[i] = b[i];
+}
+/* Gives action `a` button option `opt`; the action that had it takes a's old button. */
+static int set_binding(int a, int opt) {
+  int old = bind[a];
+  if (a == ACT_PAUSE && opt == 0) return 0;          /* pause always needs a button */
+  for (int b = 0; b < ACT_COUNT; b++) {
+    if (b == a || !opt || bind[b] != opt) continue;
+    if (b == ACT_PAUSE && old == 0) return 0;
+    bind[b] = old;
+  }
+  bind[a] = opt;
+  return 1;
+}
+
 /* ── Game state ── */
-enum { S_TITLE, S_PLAY, S_PAUSE, S_ANIM, S_RESULT };
-static int state, diff = DIFF_MEDIUM, size_idx = 4, menu_sel = 2;
+enum { S_TITLE, S_PLAY, S_PAUSE, S_ANIM, S_RESULT, S_CONTROLS };
+static int state, diff = DIFF_MEDIUM, size_idx = 4, menu_sel = 3, ctl_sel = 0;
 static const u8 SIZES[8] = { 3, 4, 5, 6, 7, 8, 9, 10 };
 static Board board;
 static u8 placed[MAXN][MAXN];          /* what the player put down (track or empty) */
@@ -260,12 +298,21 @@ static void draw_panel(void) {
   text(238 - text_w(buf), 1, buf, COL_MUTED);
   draw_fuel();
   draw_palette();
-  static const char* const KEYS[4] = { "A", "B", "L R", "SELECT" };
-  static const char* const WHAT[4] = { "poner", "quitar", "pieza", "men\xFA" };
+  /* hints follow the configured buttons */
+  const char* names[ACT_COUNT];
+  for (int i = 0; i < ACT_COUNT; i++) names[i] = bind[i] == 4 ? "SEL" : BTN_NAME[bind[i]];
+  char piece_keys[12]; int pk = 0;
+  if (bind[ACT_PREV]) { const char* t = names[ACT_PREV]; while (*t) piece_keys[pk++] = *t++; }
+  if (bind[ACT_PREV] && bind[ACT_NEXT]) piece_keys[pk++] = ' ';
+  if (bind[ACT_NEXT]) { const char* t = names[ACT_NEXT]; while (*t) piece_keys[pk++] = *t++; }
+  piece_keys[pk] = 0;
+  const char* hk[4] = { "A", bind[ACT_REMOVE] ? names[ACT_REMOVE] : "A", piece_keys, bind[ACT_PAUSE] == 4 ? "SELECT" : names[ACT_PAUSE] };
+  const char* hw[4] = { "poner", "quitar", "pieza", "men\xFA" };
   for (int i = 0; i < 4; i++) {
+    if (i == 2 && !pk) continue;
     int y = 90 + i * 10;
-    text(163, y, KEYS[i], COL_BLUE);
-    text(238 - text_w(WHAT[i]), y, WHAT[i], COL_MUTED);
+    text(163, y, hk[i], COL_BLUE);
+    text(238 - text_w(hw[i]), y, hw[i], COL_MUTED);
   }
   round_box(163, 132, 74, 24, COL_BLUE, RGB15(3, 12, 22));
   text_c(200, 133, "START", RGB15(20, 26, 31));
@@ -477,10 +524,10 @@ static void start_board(int fresh) {
 }
 
 static void draw_title_menu(void) {
-  round_box(30, 64, 180, 58, COL_WHITE, COL_FRAME);
-  const char* labels[3] = { "Dificultad", "Tama\xF1o", "" };
-  for (int i = 0; i < 3; i++) {
-    int y = 68 + i * 17;
+  round_box(30, 60, 180, 70, COL_WHITE, COL_FRAME);
+  const char* labels[4] = { "Dificultad", "Tama\xF1o", "Controles", "" };
+  for (int i = 0; i < 4; i++) {
+    int y = 63 + i * 16;
     u16 bg = menu_sel == i ? RGB15(27, 29, 31) : COL_WHITE;
     rect(34, y, 172, 15, bg);
     if (i < 2) {
@@ -492,13 +539,65 @@ static void draw_title_menu(void) {
       text_c(160, y + 1, buf, menu_sel == i ? COL_BLUE : COL_INK);
       if (menu_sel == i) { text(124, y + 1, "<", COL_BLUE); text(193, y + 1, ">", COL_BLUE); }
       if (i == 0) rect(108, y + 5, 5, 5, DIFF_COL[diff]);
+    } else if (i == 2) {
+      text(40, y + 1, labels[i], COL_MUTED);
+      text_c(160, y + 1, "Cambiar", menu_sel == i ? COL_BLUE : COL_INK);
+      if (menu_sel == i) text(193, y + 1, ">", COL_BLUE);
     } else {
-      round_box(84, y, 72, 15, menu_sel == 2 ? COL_BLUE : RGB15(20, 24, 28), menu_sel == 2 ? RGB15(3, 12, 22) : COL_FRAME);
+      round_box(84, y, 72, 15, menu_sel == 3 ? COL_BLUE : RGB15(20, 24, 28), menu_sel == 3 ? RGB15(3, 12, 22) : COL_FRAME);
       text_c(120, y + 1, "\xA1" "Jugar!", COL_WHITE);
     }
   }
-  rect(30, 124, 180, 12, COL_BG);
-  text_c(120, 124, DIFF_DESC[diff], RGB15(6, 14, 6));
+  rect(30, 131, 180, 12, COL_BG);
+  text_c(120, 130, DIFF_DESC[diff], RGB15(6, 14, 6));
+}
+
+/* ── Controls screen ── */
+static void draw_controls(void) {
+  round_box(14, 20, 212, 128, COL_WHITE, COL_BLUE);
+  text_c(120, 23, "Controles", COL_BLUE);
+  for (int i = 0; i < ACT_COUNT + 2; i++) {
+    int y = 40 + i * 15;
+    int sel = ctl_sel == i;
+    rect(20, y, 200, 14, sel ? RGB15(27, 29, 31) : COL_WHITE);
+    if (i < ACT_COUNT) {
+      text(26, y + 1, ACT_NAME[i], COL_INK);
+      text_c(178, y + 1, BTN_NAME[bind[i]], sel ? COL_BLUE : (bind[i] ? COL_INK : COL_MUTED));
+      if (sel) { text(140, y + 1, "<", COL_BLUE); text(210, y + 1, ">", COL_BLUE); }
+    } else if (i == ACT_COUNT) {
+      text_c(120, y + 1, "Restablecer", sel ? COL_BLUE : COL_INK);
+    } else {
+      round_box(84, y, 72, 14, sel ? COL_BLUE : RGB15(20, 24, 28), sel ? RGB15(3, 12, 22) : COL_FRAME);
+      text_c(120, y, "Volver", COL_WHITE);
+    }
+  }
+  text_c(120, 132, "A poner/quitar   START \xA1" "Arranca!", COL_MUTED);
+}
+static void controls_enter(void) { ctl_sel = 0; draw_controls(); state = S_CONTROLS; }
+static void title_enter(void);
+static void controls_tick(void) {
+  int changed = 0;
+  if (repeat & KEY_UP) { ctl_sel = (ctl_sel + ACT_COUNT + 1) % (ACT_COUNT + 2); changed = 1; }
+  if (repeat & KEY_DOWN) { ctl_sel = (ctl_sel + 1) % (ACT_COUNT + 2); changed = 1; }
+  if ((repeat & (KEY_LEFT | KEY_RIGHT)) && ctl_sel < ACT_COUNT) {
+    int d = (repeat & KEY_RIGHT) ? 1 : 4, opt = bind[ctl_sel];
+    /* next option this action can take (pause skips "none"; refused swaps are skipped) */
+    for (int tries = 0; tries < 5; tries++) {
+      opt = (opt + d) % 5;
+      u8 backup[ACT_COUNT]; for (int i = 0; i < ACT_COUNT; i++) backup[i] = bind[i];
+      if (set_binding(ctl_sel, opt)) break;
+      for (int i = 0; i < ACT_COUNT; i++) bind[i] = backup[i];
+    }
+    save_bindings(); changed = 1;
+  }
+  if ((pressed & KEY_A) && ctl_sel == ACT_COUNT) {
+    for (int i = 0; i < ACT_COUNT; i++) bind[i] = BIND_DEFAULT[i];
+    save_bindings(); PLAY(1, SFX_PLACE); changed = 1;
+  }
+  if (changed) { PLAY(1, SFX_MOVE); draw_controls(); }
+  if (((pressed & KEY_A) && ctl_sel == ACT_COUNT + 1) || (pressed & (KEY_B | KEY_START))) {
+    save_bindings(); PLAY(1, SFX_MOVE); title_enter(); menu_sel = 2; draw_title_menu();
+  }
 }
 static void title_enter(void) {
   hide_train(); obj_hide(0);
@@ -507,7 +606,7 @@ static void title_enter(void) {
   const CellSet* t = find_set(16);
   for (int y = 0; y < 160; y += 16) for (int x = 0; x < 240; x += 16)
     blit(t->art[((x + y) >> 4) & 1 ? ART_GRASS_B : ART_GRASS_A], x, y, 16, 16, 0);
-  for (int x = 0; x < 240; x += 16) blit(t->art[ART_STRAIGHT_H], x, 140, 16, 16, 0);
+  for (int x = 0; x < 240; x += 16) blit(t->art[ART_STRAIGHT_H], x, 144, 16, 16, 0);
   blit(title_img, 20, 8, TITLE_W, TITLE_H, 1);
   text_c(120, 50, "Une las estaciones con v\xED" "as", COL_WHITE);
   draw_title_menu();
@@ -518,21 +617,22 @@ static void title_tick(void) {
   title_train_x += 1; if (title_train_x > 300) title_train_x = -40;
   for (int k = 0; k < 3; k++) {
     set_affine(1 + k, 0, 256);
-    obj_affine(1 + k, title_train_x - k * 15, 148, k == 0 ? TILE_LOCO : k == 1 ? TILE_WAGON_B : TILE_WAGON_G, 1 + k, 0, 0);
+    obj_affine(1 + k, title_train_x - k * 15, 152, k == 0 ? TILE_LOCO : k == 1 ? TILE_WAGON_B : TILE_WAGON_G, 1 + k, 0, 0);
   }
   int changed = 0;
-  if (repeat & KEY_UP) { menu_sel = (menu_sel + 2) % 3; changed = 1; }
-  if (repeat & KEY_DOWN) { menu_sel = (menu_sel + 1) % 3; changed = 1; }
+  if (repeat & KEY_UP) { menu_sel = (menu_sel + 3) % 4; changed = 1; }
+  if (repeat & KEY_DOWN) { menu_sel = (menu_sel + 1) % 4; changed = 1; }
   if (repeat & (KEY_LEFT | KEY_RIGHT)) {
     int d = (repeat & KEY_RIGHT) ? 1 : -1;
     if (menu_sel == 0) { diff = (diff + 3 + d) % 3; changed = 1; }
     if (menu_sel == 1) { size_idx = (size_idx + 8 + d) % 8; changed = 1; }
   }
   if (changed) { PLAY(1, SFX_MOVE); draw_title_menu(); }
-  if ((pressed & KEY_START) || ((pressed & KEY_A) && menu_sel == 2)) {
+  if (menu_sel == 2 && (pressed & (KEY_A | KEY_RIGHT))) { PLAY(1, SFX_MOVE); hide_train(); controls_enter(); return; }
+  if ((pressed & KEY_START) || ((pressed & KEY_A) && menu_sel == 3)) {
     PLAY(0, SFX_WHISTLE);
     start_board(1);
-  } else if (pressed & KEY_A) { menu_sel = 2; draw_title_menu(); }
+  } else if (pressed & KEY_A) { menu_sel = 3; draw_title_menu(); }
 }
 
 static void draw_pause(void) {
@@ -551,11 +651,11 @@ static void play_tick(void) {
   if (repeat & KEY_DOWN) { cur_r = (cur_r + 1) % n; PLAY(1, SFX_MOVE); }
   if (repeat & KEY_LEFT) { cur_c = (cur_c + n - 1) % n; PLAY(1, SFX_MOVE); }
   if (repeat & KEY_RIGHT) { cur_c = (cur_c + 1) % n; PLAY(1, SFX_MOVE); }
-  if (pressed & (KEY_L | KEY_R)) {
-    piece = (piece + ((pressed & KEY_R) ? 1 : 5)) % 6;
+  if (act_pressed(ACT_NEXT) || act_pressed(ACT_PREV)) {
+    piece = (piece + (act_pressed(ACT_NEXT) ? 1 : 5)) % 6;
     draw_palette(); PLAY(1, SFX_MOVE);
   }
-  if (pressed & (KEY_A | KEY_B)) {
+  if ((pressed & KEY_A) || act_pressed(ACT_REMOVE)) {
     int base = board.cell[cur_r][cur_c];
     if (base == C_EMPTY) {
       if (placed[cur_r][cur_c]) { placed[cur_r][cur_c] = 0; PLAY(1, SFX_REMOVE); }
@@ -589,14 +689,14 @@ static void play_tick(void) {
     draw_board();
   }
 #endif
-  if (pressed & KEY_SELECT) { pause_sel = 0; obj_hide(0); draw_pause(); state = S_PAUSE; return; }
+  if (act_pressed(ACT_PAUSE)) { pause_sel = 0; obj_hide(0); draw_pause(); state = S_PAUSE; return; }
   if (msg_timer && --msg_timer == 0) draw_board();
   place_cursor();
 }
 static void pause_tick(void) {
   if (repeat & KEY_UP) { pause_sel = (pause_sel + 3) % 4; draw_pause(); PLAY(1, SFX_MOVE); }
   if (repeat & KEY_DOWN) { pause_sel = (pause_sel + 1) % 4; draw_pause(); PLAY(1, SFX_MOVE); }
-  if (pressed & (KEY_B | KEY_SELECT | KEY_START)) { draw_board(); state = S_PLAY; return; }
+  if ((pressed & (KEY_B | KEY_START)) || act_pressed(ACT_PAUSE)) { draw_board(); state = S_PLAY; return; }
   if (pressed & KEY_A) {
     switch (pause_sel) {
       case 0: draw_board(); state = S_PLAY; break;
@@ -619,12 +719,14 @@ static void result_tick(void) {
 }
 
 int main(void) {
+  REG_WAITCNT = 0x4317;   /* fast cartridge access + prefetch (SRAM 8 waitstates) */
   REG_DISPCNT = MODE3 | BG2_ON | OBJ_ON | OBJ_1D;
   REG_SOUNDCNT_X = 0x80;
   REG_SOUNDCNT_L = 0xFF77;
   REG_SOUNDCNT_H = 0x0002;
   for (int i = 0; i < 128; i++) obj_hide(i);
   load_sprites();
+  load_bindings();
   rnd_seed(0xC0FFEE);
   title_enter();
   while (1) {
@@ -639,6 +741,7 @@ int main(void) {
       case S_PAUSE: pause_tick(); break;
       case S_ANIM: anim_tick(); break;
       case S_RESULT: result_tick(); break;
+      case S_CONTROLS: controls_tick(); break;
     }
     sound_tick();
   }
